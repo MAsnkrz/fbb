@@ -18,18 +18,35 @@ import streamlit as st
 from leadfinder.export import ORDER, to_excel, to_frame
 from leadfinder.keepa_client import KeepaClient, KeepaError, build_selection
 from leadfinder.pipeline import DEFAULTS, run_job
-from leadfinder.sourcing import delete_catalogue, list_catalogues, save_catalogue
+from leadfinder.sourcing import STARTER_SITES, clean_domains, delete_catalogue, list_catalogues, save_catalogue
 from leadfinder.storage import Store
 
 st.set_page_config(page_title="Keepa Lead Finder", page_icon="📦", layout="wide")
 
+# Amazon UK root categories (IDs checked against Keepa, Dec 2026)
 QUICK_CATEGORIES = {
     "DIY & Tools": 79903031,
     "Health & Personal Care": 65801031,
+    "Beauty": 117332031,
+    "Home & Garden": 3146281,
+    "Toys & Games": 468292,
     "Computers & Accessories": 340831031,
+    "Electronics & Photo": 560798,
+    "Pet Supplies": 340840031,
+    "Baby Products": 59624031,
+    "Grocery": 340834031,
+    "Sports & Outdoors": 318949011,
+    "Automotive": 248877031,
+    "Stationery & Office Supplies": 192413031,
+    "Lighting": 213077031,
+    "Business, Industry & Science": 5866054031,
+    "Musical Instruments & DJ": 340837031,
+    "Large Appliances": 908798031,
+    "PC & Video Games": 300703,
+    "Fashion": 11961407031,
 }
-MODELS = [os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-5"), "claude-sonnet-4-5", "claude-sonnet-4-6",
-          "claude-sonnet-5", "claude-haiku-4-5", "claude-opus-4-5"]
+MODELS = [os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5"), "claude-sonnet-5-5", "claude-haiku-5-5",
+          "claude-opus-5-5", "claude-sonnet-4-5"]
 MODELS = list(dict.fromkeys(MODELS))
 
 
@@ -161,6 +178,37 @@ def page_new_run():
     searches = c.number_input("Searches per batch", value=int(f["searches_per_batch"]), min_value=1, max_value=50)
     fetches = d.number_input("Page fetches per batch", value=int(f["fetches_per_batch"]), min_value=0, max_value=50)
     model = e.selectbox("Model", MODELS, index=MODELS.index(f["model"]) if f["model"] in MODELS else 0)
+    st.markdown("**Source websites**")
+    modes = {"open": "Whole UK web (marketplaces blocked)",
+             "prefer": "Check my websites first, then the wider web",
+             "only": "ONLY my websites"}
+    src_mode = st.radio("Where agents look", list(modes), format_func=modes.get, horizontal=True,
+                        index=list(modes).index(f.get("source_mode", "open")))
+    sk = "sites_text"
+    if sk not in st.session_state or st.session_state.get("_sites_loaded_for") is not f:
+        st.session_state[sk] = "\n".join(f.get("source_sites") or [])
+        st.session_state["_sites_loaded_for"] = f
+    a, b = st.columns([3, 2])
+    with b:
+        packs = st.multiselect("Add a starter list", list(STARTER_SITES))
+        if st.button("➕ Add to my websites", disabled=not packs):
+            cur = clean_domains(st.session_state[sk])
+            for pk in packs:
+                cur += [d for d in STARTER_SITES[pk] if d not in cur]
+            st.session_state[sk] = "\n".join(cur)
+            st.rerun()
+        if st.button("🧹 Clear list"):
+            st.session_state[sk] = ""
+            st.rerun()
+    sites_txt = a.text_area("My websites (one per line, e.g. boots.com)", key=sk, height=180,
+                            disabled=src_mode == "open")
+    sites = clean_domains(sites_txt)
+    if src_mode != "open":
+        a.caption(f"{len(sites)} website(s)" + ("" if sites else " — add some, or the run uses the whole web"))
+    extra_blocked = st.text_input("Never source from (comma separated, on top of Amazon/eBay/etc.)",
+                                  value=", ".join(f.get("extra_blocked") or []),
+                                  disabled=src_mode == "only")
+
     discord = st.checkbox("Post qualified leads to Discord", value=bool(f["discord"]),
                           disabled=not secrets()["DISCORD_WEBHOOK_URL"])
 
@@ -177,6 +225,7 @@ def page_new_run():
         "use_catalogues": use_cat, "use_web": use_web, "skip_web_if_catalogue": skip_web,
         "agents": int(agents), "batch_size": int(batch), "searches_per_batch": int(searches),
         "fetches_per_batch": int(fetches), "use_fetch": int(fetches) > 0, "model": model, "discord": discord,
+        "source_mode": src_mode, "source_sites": sites, "extra_blocked": clean_domains(extra_blocked),
     }
 
     with st.expander("Keepa API query (advanced)"):
