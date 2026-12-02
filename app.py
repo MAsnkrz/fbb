@@ -54,6 +54,15 @@ def secrets() -> dict:
     return {k: os.environ.get(k, "") for k in ("KEEPA_API_KEY", "ANTHROPIC_API_KEY", "DISCORD_WEBHOOK_URL")}
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def keepa_plan(key: str) -> dict:
+    """Token balance + refill rate (free call), cached 5 min, for the time estimate."""
+    try:
+        return KeepaClient(key).token_status()
+    except Exception:
+        return {}
+
+
 @st.cache_resource
 def get_store() -> Store:
     s = Store()
@@ -246,8 +255,20 @@ def page_new_run():
     n = int(max_products)
     per = 3 if fetch_bb else 1
     batches = -(-n // int(batch))
-    st.info(f"Estimate for {n} products: ~{n * per + 15} Keepa tokens · up to {batches} agent batches · "
+    need = n * per + 15
+    plan = keepa_plan(secrets()["KEEPA_API_KEY"]) if secrets()["KEEPA_API_KEY"] else {}
+    rate, have = plan.get("refillRate"), plan.get("tokensLeft")
+    eta = ""
+    if rate:
+        mins = max(0, need - (have or 0)) / rate
+        eta = (f" · your plan refills {rate}/min ({have} now) → Keepa step ≈ "
+               + (f"{mins / 60:.1f} h" if mins >= 90 else f"{mins:.0f} min"))
+    st.info(f"Estimate for {n} products: ~{need} Keepa tokens{eta} · up to {batches} agent batches · "
             f"≤{batches * int(searches)} web searches (only for products with no catalogue match).")
+    if rate and need - (have or 0) > rate * 60:
+        st.warning("This run needs more than an hour of Keepa refill. It will pace itself and finish, but "
+                   "for faster results lower **Max products**, tighten filters, or untick **Fetch Buy Box "
+                   "data** (1 token/product instead of 3).")
 
     st.subheader("5 · Go")
     a, b, c = st.columns([2, 1, 1])
