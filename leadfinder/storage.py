@@ -108,6 +108,19 @@ class Store:
                 [(job_id, l["asin"], json.dumps(l)) for l in leads])
             self._conn.commit()
 
+    def checked_asins(self, since: float = 0, exclude_job: int | None = None) -> set[str]:
+        """ASINs that earlier runs actually processed (got past product data), optionally only recent runs."""
+        rows = self._all("SELECT l.asin, l.data FROM leads l JOIN jobs j ON j.id = l.job_id "
+                         "WHERE j.created >= ? AND j.id != ?", (since, exclude_job or -1))
+        out = set()
+        for r in rows:
+            try:
+                if json.loads(r["data"]).get("status") not in (None, "PENDING"):
+                    out.add(r["asin"])
+            except ValueError:
+                pass
+        return out
+
     def get_leads(self, job_id: int) -> list[dict]:
         return [json.loads(r["data"]) for r in
                 self._all("SELECT data FROM leads WHERE job_id=?", (job_id,))]
