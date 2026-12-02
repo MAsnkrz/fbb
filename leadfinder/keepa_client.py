@@ -40,17 +40,23 @@ class KeepaClient:
         self.log = log
         self.http = session or requests.Session()
         self.tokens_left: int | None = None
+        self.refill_rate: int | None = None
+        self.should_stop: Callable[[], None] | None = None  # raises to cancel during long waits
+        self.max_token_wait = 8 * 3600  # seconds a single request may wait for tokens to refill
 
     # ------------------------------------------------------------------ core
     def _request(self, method: str, path: str, params: dict | None = None, body: dict | None = None,
                  timeout: int = 180) -> dict:
         q = {"key": self.key, "domain": self.domain, **(params or {})}
-        for attempt in range(12):
+        attempt = 0          # counts real failures only (network / server errors)
+        waited = 0.0         # time spent waiting for token refills (not a failure)
+        while attempt < 12:
             try:
                 r = self.http.request(method, f"{KEEPA_BASE}/{path}", params=q,
                                       json=body, timeout=timeout)
             except requests.RequestException as e:
-                wait = min(5 * (attempt + 1), 60)
+                attempt += 1
+                wait = min(5 * attempt, 60)
                 self.log(f"Keepa network error ({e}); retrying in {wait}s")
                 time.sleep(wait)
                 continue
@@ -59,14 +65,22 @@ class KeepaClient:
             except ValueError:
                 data = {}
             if r.status_code == 429:
-                refill_ms = data.get("refillIn") or 60000
-                wait = min(max(refill_ms / 1000, 5) + 2, 600)
+                # Out of tokens is not an error: the bucket refills every minute. Wait as long as it takes.
                 self.tokens_left = data.get("tokensLeft", self.tokens_left)
-                self.log(f"Keepa tokens exhausted (left: {self.tokens_left}); waiting {wait:.0f}s for refill")
-                time.sleep(wait)
+                self.refill_rate = data.get("refillRate") or self.refill_rate
+                rate = max(1, self.refill_rate or 20)
+                deficit = max(0, -(self.tokens_left or 0)) + 1
+                wait = min(max(deficit / rate * 60, (data.get("refillIn") or 60000) / 1000) + 2, 900)
+                if waited + wait > self.max_token_wait:
+                    raise KeepaError(f"Keepa {path}: still out of tokens after {waited / 3600:.1f}h")
+                self.log(f"Keepa tokens exhausted (left: {self.tokens_left}, refill {rate}/min); "
+                         f"waiting {wait / 60:.1f} min")
+                self._sleep(wait)
+                waited += wait
                 continue
             if r.status_code >= 500:
-                wait = min(10 * (attempt + 1), 120)
+                attempt += 1
+                wait = min(10 * attempt, 120)
                 self.log(f"Keepa server error {r.status_code}; retrying in {wait}s")
                 time.sleep(wait)
                 continue
@@ -74,12 +88,39 @@ class KeepaClient:
                 err = data.get("error") or r.text[:300]
                 raise KeepaError(f"Keepa {path} failed ({r.status_code}): {err}")
             self.tokens_left = data.get("tokensLeft", self.tokens_left)
+            self.refill_rate = data.get("refillRate") or self.refill_rate
             return data
         raise KeepaError(f"Keepa {path}: gave up after repeated retries")
+
+    def _sleep(self, seconds: float):
+        """Sleep in short steps so a cancelled run stops promptly."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.should_stop:
+                self.should_stop()
+            time.sleep(min(5, max(0, end - time.time())))
+
+    def _wait_for_tokens(self, needed: int):
+        """Pace requests: wait until the bucket holds `needed` tokens instead of driving it negative."""
+        if self.tokens_left is None or self.refill_rate is None:
+            try:
+                self.token_status()
+            except KeepaError:
+                return
+        rate = max(1, self.refill_rate or 20)
+        short = needed - (self.tokens_left or 0)
+        if short > 0:
+            wait = short / rate * 60 + 2
+            self.log(f"Pacing: need {needed} tokens, have {self.tokens_left} (refill {rate}/min) — "
+                     f"waiting {wait / 60:.1f} min")
+            self._sleep(wait)
+            self.tokens_left = (self.tokens_left or 0) + int(wait / 60 * rate)
 
     # --------------------------------------------------------------- helpers
     def token_status(self) -> dict:
         data = self._request("GET", "token")
+        self.tokens_left = data.get("tokensLeft", self.tokens_left)
+        self.refill_rate = data.get("refillRate") or self.refill_rate
         return {"tokensLeft": data.get("tokensLeft"), "refillRate": data.get("refillRate"),
                 "refillIn": data.get("refillIn")}
 
@@ -121,15 +162,30 @@ class KeepaClient:
                      progress: Callable[[int, int], None] | None = None) -> list[dict]:
         asins = list(asins)
         out: list[dict] = []
-        for i in range(0, len(asins), 100):
-            chunk = asins[i:i + 100]
+        per = 3 if buybox else 1
+        try:
+            self.token_status()
+        except KeepaError:
+            pass
+        rate = max(1, self.refill_rate or 20)
+        # Batch size follows the plan: about 5 minutes of refill per request, 10-100 ASINs.
+        size = max(10, min(100, (rate * 5) // per))
+        total_tokens = len(asins) * per
+        eta = max(0, total_tokens - (self.tokens_left or 0)) / rate
+        self.log(f"Keepa plan: {self.tokens_left} tokens, refill {rate}/min · batches of {size} · "
+                 f"this step needs ~{total_tokens} tokens ≈ {eta:.0f} min")
+        i = 0
+        while i < len(asins):
+            chunk = asins[i:i + size]
+            self._wait_for_tokens(len(chunk) * per)
             params = {"asin": ",".join(chunk), "stats": 90}
             if buybox:
                 params["buybox"] = 1
             data = self._request("GET", "product", params)
             out.extend(data.get("products") or [])
+            i += len(chunk)
             if progress:
-                progress(min(i + 100, len(asins)), len(asins))
+                progress(min(i, len(asins)), len(asins))
         return out
 
 
