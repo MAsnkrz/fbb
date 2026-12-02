@@ -218,18 +218,54 @@ def run_job(store: Store, job_id: int, secrets: dict):
         log(f"FAILED: {e}\n{traceback.format_exc()[-1500:]}")
 
 
-def notify_discord(url: str, name: str, leads: list[dict], summary: dict, log):
+def _money(v):
+    return f"£{v:,.2f}" if isinstance(v, (int, float)) else "–"
+
+
+def lead_embed(l: dict, run_name: str) -> dict:
+    """One compact Discord card per lead: headline numbers in the title, 3-4 short lines below."""
+    c = l.get("calc") or {}
+    ok = l["status"] == "QUALIFIED"
+    title = (f"{'✅' if ok else '⚠️'} {_money(c.get('profit'))} · {c.get('roi_pct') or 0:.1f}% ROI — "
+             f"{(l.get('title') or l['asin'])[:180]}")
+    site = l.get("site") or "source"
+    src = f"[{site}]({l['url']})" if l.get("url") else site
+    bits = [f"🛒 Sell **{_money(l.get('buybox'))}** · Buy **{_money(c.get('cost_inc_vat'))}** inc VAT "
+            f"({src}) · Fees {_money(c.get('total_fees'))}"]
+    stats = [f"BSR {l['bsr']:,}" if l.get("bsr") else None,
+             f"{l['monthly_sold']}+/mo" if l.get("monthly_sold") else None,
+             f"{l['offers']} sellers" if l.get("offers") is not None else None,
+             f"BB 90d {_money(l.get('buybox_avg90'))}" if l.get("buybox_avg90") else None,
+             f"{c['margin_pct']:.0f}% margin" if c.get("margin_pct") is not None else None]
+    bits.append("📊 " + " · ".join(x for x in stats if x))
+    bits.append(f"🔗 [Amazon]({l['amazon_url']}) · [Keepa](https://keepa.com/#!product/2-{l['asin']})"
+                + (f" · [Source]({l['url']})" if l.get("url") else ""))
+    warn = "; ".join(x for x in [l.get("flag"), (l.get("notes") or "")[:160] if not ok else ""] if x)
+    if warn:
+        bits.append(f"⚠️ {warn}")
+    return {"title": title[:256], "url": l["amazon_url"], "description": "\n".join(bits)[:1000],
+            "color": 0x2ECC71 if ok else 0xF1C40F,
+            "footer": {"text": f"{run_name} · {l['asin']}" + (f" · EAN {l['ean'].split(',')[0]}" if l.get("ean") else "")}}
+
+
+def notify_discord(url: str, name: str, leads: list[dict], summary: dict, log, max_leads: int = 30):
     top = sorted([l for l in leads if l["status"] in ("QUALIFIED", "REVIEW")],
-                 key=lambda l: -(l["calc"] or {}).get("profit", 0))[:10]
-    lines = [f"**{name}** finished — {summary['counts']}"]
-    for l in top:
-        c = l["calc"]
-        lines.append(f"• {l['status']}: [{l['title'][:60]}]({l['amazon_url']}) — £{c['profit']:.2f} / "
-                     f"{c['roi_pct']:.0f}% ROI · {l.get('site')} £{l.get('source_price')}"
-                     + (f" ⚠️ {l['flag']}" if l.get("flag") else ""))
+                 key=lambda l: (l["status"] != "QUALIFIED", -(l["calc"] or {}).get("profit", 0)))[:max_leads]
+    counts = summary.get("counts") or {}
+    head = (f"📦 **{name}** — ✅ {counts.get('QUALIFIED', 0)} qualified · ⚠️ {counts.get('REVIEW', 0)} review · "
+            f"{counts.get('NEAR-MISS', 0)} near-miss · {summary.get('leads', 0)} checked")
     if not top:
-        lines.append("No qualified leads this run.")
+        head += "\nNo qualified leads this run."
     try:
-        requests.post(url, json={"content": "\n".join(lines)[:1900]}, timeout=20)
+        embeds = [lead_embed(l, name) for l in top]
+        for k in range(0, max(1, len(embeds)), 10):  # Discord allows 10 embeds per message
+            body = {"embeds": embeds[k:k + 10]}
+            if k == 0:
+                body["content"] = head
+            r = requests.post(url, json=body, timeout=20)
+            if r.status_code >= 300:
+                log(f"Discord post failed: {r.status_code} {r.text[:200]}")
+                break
+            time.sleep(1)
     except Exception as e:
         log(f"Discord post failed: {e}")
