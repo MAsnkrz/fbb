@@ -164,6 +164,16 @@ def page_new_run():
                                   max_value=10000)
     fetch_bb = d.checkbox("Fetch Buy Box data (3 tokens/product)", value=bool(f["fetch_buybox"]))
     excl = st.text_input("Exclude brands (comma separated)", value=", ".join(f.get("exclude_brands") or []))
+    a, b = st.columns([2, 1])
+    skip_checked = a.checkbox("Skip products already checked in earlier runs (continue down the list)",
+                              value=bool(f.get("skip_checked", True)),
+                              help="Run 200, then run again with the same filters to get the next 200.")
+    skip_days = b.number_input("…checked in the last N days (0 = ever)", value=int(f.get("skip_days", 30) or 0),
+                               min_value=0, step=7, disabled=not skip_checked)
+    if skip_checked:
+        _since = time.time() - skip_days * 86400 if skip_days else 0
+        _n = len(store.checked_asins(_since))
+        a.caption(f"{_n:,} products checked so far will be skipped" if _n else "Nothing checked yet")
 
     # ---- profit
     st.subheader("3 · Profit bar")
@@ -230,6 +240,7 @@ def page_new_run():
         "buybox_min": bb_min or None, "buybox_max": bb_max or None,
         "max_products": int(max_products), "fetch_buybox": fetch_bb,
         "exclude_brands": [x.strip() for x in excl.split(",") if x.strip()],
+        "skip_checked": skip_checked, "skip_days": int(skip_days),
         "profit_min": profit_min, "roi_min": roi_min, "referral_mode": ref_mode, "unknown_vat_as": unk,
         "use_catalogues": use_cat, "use_web": use_web, "skip_web_if_catalogue": skip_web,
         "agents": int(agents), "batch_size": int(batch), "searches_per_batch": int(searches),
