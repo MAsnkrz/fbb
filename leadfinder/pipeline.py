@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import time
 import traceback
+from datetime import datetime, timezone
+from urllib.parse import urlencode
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
@@ -209,7 +211,7 @@ def run_job(store: Store, job_id: int, secrets: dict):
         log(f"Done: {counts}")
 
         if p.get("discord") and secrets.get("DISCORD_WEBHOOK_URL"):
-            notify_discord(secrets["DISCORD_WEBHOOK_URL"], job["name"], leads, summary, log)
+            notify_discord(secrets["DISCORD_WEBHOOK_URL"], job["name"], leads, summary, log, p)
     except Cancelled:
         store.update_job(job_id, status="cancelled", stage="cancelled", finished=time.time())
         log("Run cancelled")
@@ -222,33 +224,90 @@ def _money(v):
     return f"£{v:,.2f}" if isinstance(v, (int, float)) else "–"
 
 
-def lead_embed(l: dict, run_name: str) -> dict:
-    """One compact Discord card per lead: headline numbers in the title, 3-4 short lines below."""
+def filters_text(p: dict) -> str:
+    def rng(a, b, fmt="{:,}"):
+        if a and b:
+            return f"{fmt.format(a)}–{fmt.format(b)}"
+        return f"≥{fmt.format(a)}" if a else (f"≤{fmt.format(b)}" if b else "")
+    parts = [p.get("category_name") or (f"cat {p['category_id']}" if p.get("category_id") else "custom query")]
+    if p.get("bsr_min") or p.get("bsr_max"):
+        parts.append("BSR " + rng(p.get("bsr_min"), p.get("bsr_max")))
+    if p.get("offers_min") or p.get("offers_max"):
+        parts.append(rng(p.get("offers_min"), p.get("offers_max")) + " sellers")
+    if p.get("fbm_zero"):
+        parts.append("0 FBM")
+    if p.get("bb_drop90_max"):
+        parts.append(f"≤{p['bb_drop90_max']}% BB 90d drop")
+    if p.get("monthly_sold_min"):
+        parts.append(f"≥{p['monthly_sold_min']} sold/mo")
+    parts.append(f"≥{float(p.get('roi_min') or 0):.1f}% ROI")
+    parts.append(f"≥£{float(p.get('profit_min') or 0):.2f} profit")
+    return "Filters: " + " | ".join(parts)
+
+
+def sas_url(term: str, l: dict, c: dict) -> str:
+    q = {"search_term": term, "asin": l["asin"]}
+    if c.get("cost_inc_vat") is not None:
+        q["sas_cost_price"] = f"{c['cost_inc_vat']:.2f}"
+    if l.get("buybox"):
+        q["sas_sale_price"] = f"{l['buybox']:.2f}"
+    if l.get("url"):
+        q["source_url"] = l["url"]
+    return "https://sas.selleramp.com/sas/lookup?" + urlencode(q)
+
+
+def lead_embed(l: dict, p: dict, run_name: str) -> dict:
+    """Full lead card, same layout as the Cowork runs: one field per figure."""
     c = l.get("calc") or {}
     ok = l["status"] == "QUALIFIED"
-    title = (f"{'✅' if ok else '⚠️'} {_money(c.get('profit'))} · {c.get('roi_pct') or 0:.1f}% ROI — "
-             f"{(l.get('title') or l['asin'])[:180]}")
-    site = l.get("site") or "source"
-    src = f"[{site}]({l['url']})" if l.get("url") else site
-    bits = [f"🛒 Sell **{_money(l.get('buybox'))}** · Buy **{_money(c.get('cost_inc_vat'))}** inc VAT "
-            f"({src}) · Fees {_money(c.get('total_fees'))}"]
-    stats = [f"BSR {l['bsr']:,}" if l.get("bsr") else None,
-             f"{l['monthly_sold']}+/mo" if l.get("monthly_sold") else None,
-             f"{l['offers']} sellers" if l.get("offers") is not None else None,
-             f"BB 90d {_money(l.get('buybox_avg90'))}" if l.get("buybox_avg90") else None,
-             f"{c['margin_pct']:.0f}% margin" if c.get("margin_pct") is not None else None]
-    bits.append("📊 " + " · ".join(x for x in stats if x))
-    bits.append(f"🔗 [Amazon]({l['amazon_url']}) · [Keepa](https://keepa.com/#!product/2-{l['asin']})"
-                + (f" · [Source]({l['url']})" if l.get("url") else ""))
-    warn = "; ".join(x for x in [l.get("flag"), (l.get("notes") or "")[:160] if not ok else ""] if x)
-    if warn:
-        bits.append(f"⚠️ {warn}")
-    return {"title": title[:256], "url": l["amazon_url"], "description": "\n".join(bits)[:1000],
-            "color": 0x2ECC71 if ok else 0xF1C40F,
-            "footer": {"text": f"{run_name} · {l['asin']}" + (f" · EAN {l['ean'].split(',')[0]}" if l.get("ean") else "")}}
+    head = "✅ PASSES FILTERS" if ok else "⚠️ REVIEW"
+    cost_inc = c.get("cost_inc_vat")
+    cost_ex = round(cost_inc / 1.2, 2) if isinstance(cost_inc, (int, float)) else None
+    fees = c.get("total_fees")
+    vat_fees = round(fees * 0.2, 2) if isinstance(fees, (int, float)) else None
+    vat_due = (round(c["net_vat"] - vat_fees, 2)
+               if isinstance(c.get("net_vat"), (int, float)) and vat_fees is not None else None)
+    ean = (l.get("ean") or "").split(",")[0].strip()
+    site = l.get("site") or "–"
+
+    def f(name, value, inline=True):
+        return {"name": name, "value": str(value)[:1024] or "–", "inline": inline}
+
+    fields = [
+        f("🛒 Amazon Price", _money(l.get("buybox"))),
+        f("📊 BSR", f"{l['bsr']:,}" if l.get("bsr") else "–"),
+        f("📦 Est. Sales/mo", f"~{l['monthly_sold']}" if l.get("monthly_sold") else "–"),
+        f("👥 Sellers", l["offers"] if l.get("offers") is not None else "–"),
+        f("📈 BB 30d Avg", _money(l.get("buybox_avg30"))),
+        f("📈 BB 90d Avg", _money(l.get("buybox_avg90"))),
+        f("💸 Cost (ex-VAT)", _money(cost_ex)),
+        f("💸 Purchase Cost (inc-VAT)", _money(cost_inc)),
+        f("🏦 Referral Fee", f"{_money(c.get('referral_fee'))} ({c.get('referral_pct_used', 0):.0f}%)"),
+        f("📦 FBA Fee", _money(c.get("fba_fee"))),
+        f("💻 Digital Services", _money(c.get("digital_fee"))),
+        f("🧾 Total Fees", _money(fees)),
+        f("🏛️ VAT on Fees (reclaim)", _money(vat_fees)),
+        f("🏛️ VAT Due (HMRC)", _money(vat_due)),
+        f("💰 Net Profit", f"**{_money(c.get('profit'))}**"),
+        f("📈 ROI", f"**{c['roi_pct']:.1f}%**" if c.get("roi_pct") is not None else "–"),
+        f("📐 Margin", f"{c['margin_pct']:.1f}%" if c.get("margin_pct") is not None else "–"),
+        f("🔗 ASIN", f"[{l['asin']}]({l['amazon_url']})"),
+        f("🏪 Source", f"[{site}]({l['url']})" if l.get("url") else site),
+        f("🔍 SAS Title", f"[Search by title]({sas_url((l.get('title') or '')[:120], l, c)})"),
+        f("🔍 SAS EAN", f"[Search by barcode]({sas_url(ean, l, c)})" if ean else "No EAN"),
+    ]
+    notes = "; ".join(x for x in [l.get("flag"), l.get("notes")] if x)
+    if notes:
+        fields.append(f("📝 Check before buying", notes[:1000], inline=False))
+    return {"title": f"{head} — {(l.get('title') or l['asin'])}"[:256], "url": l["amazon_url"],
+            "description": filters_text(p)[:4000], "color": 0x2ECC71 if ok else 0xF1C40F,
+            "fields": fields, "footer": {"text": f"Keepa Lead Finder • {run_name}"[:2048]},
+            "timestamp": datetime.now(timezone.utc).isoformat()}
 
 
-def notify_discord(url: str, name: str, leads: list[dict], summary: dict, log, max_leads: int = 30):
+def notify_discord(url: str, name: str, leads: list[dict], summary: dict, log, p: dict | None = None,
+                   max_leads: int = 30):
+    p = p or {}
     top = sorted([l for l in leads if l["status"] in ("QUALIFIED", "REVIEW")],
                  key=lambda l: (l["status"] != "QUALIFIED", -(l["calc"] or {}).get("profit", 0)))[:max_leads]
     counts = summary.get("counts") or {}
@@ -257,15 +316,16 @@ def notify_discord(url: str, name: str, leads: list[dict], summary: dict, log, m
     if not top:
         head += "\nNo qualified leads this run."
     try:
-        embeds = [lead_embed(l, name) for l in top]
-        for k in range(0, max(1, len(embeds)), 10):  # Discord allows 10 embeds per message
-            body = {"embeds": embeds[k:k + 10]}
-            if k == 0:
-                body["content"] = head
-            r = requests.post(url, json=body, timeout=20)
+        r = requests.post(url, json={"username": "Keepa Lead Finder", "content": head}, timeout=20)
+        for l in top:  # one card per message, like the Cowork runs (full cards are near Discord's 6,000-char cap)
+            time.sleep(1.2)
+            r = requests.post(url, json={"username": "Keepa Lead Finder", "embeds": [lead_embed(l, p, name)]},
+                              timeout=20)
+            if r.status_code == 429:
+                time.sleep(float((r.json() or {}).get("retry_after", 2)) + 0.5)
+                r = requests.post(url, json={"username": "Keepa Lead Finder",
+                                             "embeds": [lead_embed(l, p, name)]}, timeout=20)
             if r.status_code >= 300:
-                log(f"Discord post failed: {r.status_code} {r.text[:200]}")
-                break
-            time.sleep(1)
+                log(f"Discord post failed for {l['asin']}: {r.status_code} {r.text[:200]}")
     except Exception as e:
         log(f"Discord post failed: {e}")
