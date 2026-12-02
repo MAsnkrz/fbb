@@ -11,7 +11,15 @@ Pick a category and filters, press **Start run**, close the tab. The run carries
 
 There are no browser permission prompts and no 200-search session cap. Your own API keys do the work.
 
-## Statuses
+## ### Source websites (New run → 4 · Sourcing)
+Choose where the research agents look:
+- **Whole UK web**: Amazon, eBay, AliExpress, Temu and the other marketplaces are always blocked.
+- **My websites first**: the agents check your list first, then fall back to the wider UK web.
+- **ONLY my websites**: web search and page fetch are restricted to your list at the API level.
+
+Type domains one per line (boots.com, screwfix.com …), or add a starter list (Health & Beauty, DIY & Tools, Toys, Electronics, Pet, General). "Never source from" adds extra blocked sites. Website lists are saved with presets, so you can keep one per category.
+
+Statuses
 
 | Status | Meaning |
 |---|---|
