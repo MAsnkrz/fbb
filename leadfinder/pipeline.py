@@ -27,6 +27,7 @@ DEFAULTS = {
     "source_mode": "open", "source_sites": [], "extra_blocked": [],
     "model": os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5"),
     "keepa_query_override": None, "discord": True,
+    "skip_checked": True, "skip_days": 30,
 }
 
 
@@ -93,8 +94,21 @@ def run_job(store: Store, job_id: int, secrets: dict):
         # ---------------- 1. Product Finder
         selection = p.get("keepa_query_override") or build_selection(p)
         log(f"Keepa query: {selection}")
-        asins, total = keepa.find_products(selection, int(p["max_products"]))
-        log(f"Keepa matched {total} products; taking {len(asins)}")
+        want = int(p["max_products"])
+        seen: set[str] = set()
+        if p.get("skip_checked"):
+            days = int(p.get("skip_days") or 0)
+            since = time.time() - days * 86400 if days > 0 else 0
+            seen = store.checked_asins(since, exclude_job=job_id)
+        # Pull extra ASINs so there are still `want` new ones after skipping (finder: ~1 token per 100 ASINs)
+        asins, total = keepa.find_products(selection, min(10000, want + len(seen)))
+        if seen:
+            fresh = [a for a in asins if a not in seen]
+            log(f"Skipping {len(asins) - len(fresh)} products already checked "
+                f"{'in the last ' + str(p.get('skip_days')) + ' days' if int(p.get('skip_days') or 0) > 0 else 'in earlier runs'}")
+            asins = fresh
+        asins = asins[:want]
+        log(f"Keepa matched {total} products; taking {len(asins)} new")
         store.update_job(job_id, summary={"keepa_total": total, "taken": len(asins)})
         if not asins:
             store.update_job(job_id, status="done", stage="done", progress=1.0, finished=time.time(),
