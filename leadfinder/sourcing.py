@@ -18,6 +18,37 @@ MARKETPLACE_DOMAINS = [
     "facebook.com", "gumtree.com", "manomano.co.uk",
 ]
 
+# Starter lists for the "Source websites" box (edit freely in the dashboard).
+STARTER_SITES = {
+    "General / discount": ["argos.co.uk", "bmstores.co.uk", "homebargains.co.uk", "theworks.co.uk",
+                           "therange.co.uk", "wilko.com", "poundland.co.uk", "robertdyas.co.uk",
+                           "hughes.co.uk", "very.co.uk", "tesco.com", "asda.com", "sainsburys.co.uk"],
+    "Health & Beauty": ["boots.com", "superdrug.com", "savers.co.uk", "chemistdirect.co.uk",
+                        "pharmacy2u.co.uk", "lookfantastic.com", "feelunique.com", "allbeauty.com",
+                        "beautybay.com", "justmylook.com", "escentual.com", "notino.co.uk"],
+    "DIY & Tools": ["screwfix.com", "toolstation.com", "diy.com", "wickes.co.uk", "toolstop.co.uk",
+                    "ffx.co.uk", "dm-tools.co.uk", "anglia-tool-centre.co.uk", "powertoolworld.co.uk",
+                    "cef.co.uk", "toolden.co.uk", "huttonsonline.co.uk"],
+    "Toys": ["smythstoys.com", "theentertainer.com", "hamleys.com", "zavvi.com", "forbiddenplanet.com"],
+    "Electronics / computers": ["currys.co.uk", "scan.co.uk", "overclockers.co.uk", "ebuyer.com",
+                                "box.co.uk", "johnlewis.com", "laptopsdirect.co.uk", "cclonline.com"],
+    "Pet": ["petsathome.com", "zooplus.co.uk", "petplanet.co.uk", "viovet.co.uk", "jollyes.co.uk"],
+}
+
+
+def clean_domains(raw) -> list[str]:
+    """'https://www.Boots.com/x' -> 'boots.com'. Accepts a list or newline/comma text."""
+    if isinstance(raw, str):
+        raw = re.split(r"[\s,;]+", raw)
+    out = []
+    for d in raw or []:
+        d = str(d).strip().lower()
+        d = re.sub(r"^[a-z]+://", "", d).split("/")[0].split("?")[0]
+        d = re.sub(r"^www\.", "", d).strip(".")
+        if d and "." in d and d not in out:
+            out.append(d)
+    return out
+
 
 # ============================================================ catalogues
 def norm_ean(v) -> str:
@@ -140,6 +171,7 @@ PROMPT = """You are sourcing UK buy-prices for {n} Amazon UK products for an FBA
 For EACH product find a live, buyable UK source: an independent UK retailer, trade/DIY merchant, pharmacy, wholesaler or the brand's own UK site, where it can be bought today at a real GBP price.
 Not valid: Amazon, eBay, AliExpress, Temu, Etsy, Wish, OnBuy, Fruugo, Facebook, Gumtree, ManoMano, or price-comparison sites (use those only to discover the real retailer).
 
+{sites}
 Efficiency: you have a limited number of web searches for the whole batch. Search the EAN, or brand + exact model/part number + "UK". Skip (not found, note "Amazon-only/private label") obvious Amazon-exclusive or generic private-label brands unless you have searches to spare. Use web fetch, if available, to open a candidate product page and confirm price, pack size and stock.
 
 CRITICAL — variant check. Past runs had most false positives from variant mismatches (pack of 1 vs pack of 3; 18mm vs 50mm tape; 500g vs 1kg; single box vs 2 boxes). Only mark found=true if the source is the SAME pack size / quantity / size / width / colour as the Amazon listing (use the title and the Items value). If the source only sells singles and the listing is a multipack you may multiply the unit price, and say so in notes ("x3 for 3-pack"). If a trade case is the only option, give the per-unit price and state the case size and case price in notes.
@@ -163,7 +195,8 @@ def _extract_json(text: str):
 
 class WebSourcer:
     def __init__(self, api_key: str, model: str, searches_per_batch: int = 12, fetches_per_batch: int = 10,
-                 use_fetch: bool = True, log: Callable[[str], None] = print, client=None):
+                 use_fetch: bool = True, log: Callable[[str], None] = print, client=None,
+                 source_mode: str = "open", source_sites=None, extra_blocked=None):
         if client is None:
             import anthropic
             if not api_key:
@@ -179,17 +212,37 @@ class WebSourcer:
         self.fetches = fetches_per_batch
         self.use_fetch = use_fetch
         self.log = log
+        self.source_sites = clean_domains(source_sites)
+        self.source_mode = source_mode if self.source_sites else "open"
+        self.blocked = list(dict.fromkeys(MARKETPLACE_DOMAINS + clean_domains(extra_blocked)))
         self.searches_used = 0
         self.fetches_used = 0
         self.input_tokens = 0
         self.output_tokens = 0
 
+    def _domain_filter(self) -> dict:
+        # The API accepts allowed_domains OR blocked_domains, not both.
+        if self.source_mode == "only":
+            return {"allowed_domains": self.source_sites}
+        return {"blocked_domains": self.blocked}
+
+    def _sites_text(self) -> str:
+        if self.source_mode == "only":
+            return ("ONLY source from these websites (searches are restricted to them): "
+                    + ", ".join(self.source_sites) + "\n")
+        if self.source_mode == "prefer":
+            return ("Check these preferred websites FIRST (e.g. search 'site:domain EAN' or brand+model), "
+                    "then the wider UK web if not found: " + ", ".join(self.source_sites) + "\n")
+        extra = [d for d in self.blocked if d not in MARKETPLACE_DOMAINS]
+        return ("Also never use: " + ", ".join(extra) + "\n") if extra else ""
+
     def _tools(self):
         tools = [{"type": "web_search_20250305", "name": "web_search", "max_uses": self.searches,
-                  "blocked_domains": MARKETPLACE_DOMAINS,
+                  **self._domain_filter(),
                   "user_location": {"type": "approximate", "country": "GB"}}]
         if self.use_fetch and self.fetches > 0:
-            tools.append({"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": self.fetches})
+            tools.append({"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": self.fetches,
+                          **self._domain_filter()})
         return tools
 
     def _call(self, messages):
@@ -216,7 +269,7 @@ class WebSourcer:
         rows = "\n".join(" | ".join(str(x) for x in [
             l["asin"], l.get("ean") or "none", l.get("brand") or "", (l.get("title") or "")[:140],
             l.get("num_items") or l.get("package_qty") or "?", l.get("buybox") or "?"]) for l in leads)
-        messages = [{"role": "user", "content": PROMPT.format(n=len(leads), rows=rows)}]
+        messages = [{"role": "user", "content": PROMPT.format(n=len(leads), rows=rows, sites=self._sites_text())}]
         resp = None
         for _ in range(6):  # handle pause_turn for long server-tool turns
             resp = self._call(messages)
