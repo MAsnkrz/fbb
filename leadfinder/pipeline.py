@@ -22,7 +22,8 @@ DEFAULTS = {
     "profit_min": 1.50, "roi_min": 20.0, "referral_mode": "keepa", "unknown_vat_as": "inc",
     "use_catalogues": True, "use_web": True, "skip_web_if_catalogue": True,
     "agents": 8, "batch_size": 10, "searches_per_batch": 12, "fetches_per_batch": 10, "use_fetch": True,
-    "model": os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-5"),
+    "source_mode": "open", "source_sites": [], "extra_blocked": [],
+    "model": os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5"),
     "keepa_query_override": None, "discord": True,
 }
 
@@ -157,7 +158,9 @@ def run_job(store: Store, job_id: int, secrets: dict):
                 f"(model {p['model']}, ≤{p['searches_per_batch']} searches per batch)")
             store.update_job(job_id, stage="web sourcing", progress=0.25)
             src = WebSourcer(secrets.get("ANTHROPIC_API_KEY", ""), p["model"], int(p["searches_per_batch"]),
-                             int(p["fetches_per_batch"]), bool(p["use_fetch"]), log=log)
+                             int(p["fetches_per_batch"]), bool(p["use_fetch"]), log=log,
+                             source_mode=p.get("source_mode", "open"), source_sites=p.get("source_sites"),
+                             extra_blocked=p.get("extra_blocked"))
             done = 0
             with ThreadPoolExecutor(max_workers=max(1, int(p["agents"]))) as ex:
                 futs = {ex.submit(src.source_batch, b): b for b in batches}
