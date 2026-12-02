@@ -210,6 +210,7 @@ def parse_product(p: dict) -> dict:
     else:
         bb = _cur(st, "current", CSV_BUY_BOX_SHIPPING)
     bb_avg90 = _cur(st, "avg90", CSV_BUY_BOX_SHIPPING)
+    bb_avg30 = _cur(st, "avg30", CSV_BUY_BOX_SHIPPING)
     new_price = _cur(st, "current", CSV_NEW)
 
     fees = p.get("fbaFees") or {}
@@ -229,6 +230,7 @@ def parse_product(p: dict) -> dict:
         "monthly_sold": p.get("monthlySold"),
         "buybox": round(bb / 100, 2) if bb else None,
         "buybox_avg90": round(bb_avg90 / 100, 2) if bb_avg90 else None,
+        "buybox_avg30": round(bb_avg30 / 100, 2) if bb_avg30 else None,
         "new_price": round(new_price / 100, 2) if new_price else None,
         "fba_fee": round(fba / 100, 2) if fba and fba > 0 else None,
         "referral_pct": float(ref) if ref not in (None, -1) else None,
