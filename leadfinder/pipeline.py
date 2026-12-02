@@ -86,6 +86,7 @@ def run_job(store: Store, job_id: int, secrets: dict):
     try:
         store.update_job(job_id, status="running", stage="keepa finder", progress=0.02)
         keepa = KeepaClient(secrets.get("KEEPA_API_KEY", ""), log=log)
+        keepa.should_stop = check_cancel
 
         # ---------------- 1. Product Finder
         selection = p.get("keepa_query_override") or build_selection(p)
